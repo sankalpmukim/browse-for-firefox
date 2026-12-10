@@ -4,7 +4,8 @@
 
 import http from "node:http";
 import fs from "node:fs";
-import { SOCKET, DATA_DIR, STATE_DIR, LOG_FILE, VERSION, ensurePrivateDir } from "./paths.mjs";
+import { SOCKET, DATA_DIR, STATE_DIR, LOG_FILE, VERSION, BIN_WRAPPER, ensurePrivateDir } from "./paths.mjs";
+import { dispatchEvent } from "./hooks.mjs";
 import { readSecret, listSecrets, totp } from "./secrets.mjs";
 
 const MAX_TO_EXTENSION = 1024 * 1024 - 64;
@@ -61,6 +62,13 @@ export function runHost() {
       extension = { extension: msg.extension, firefox: msg.firefox };
       log("hello from extension", msg.extension, "firefox", msg.firefox);
       send({ type: "hello-ack", version: VERSION, socket: SOCKET, pid: process.pid, relayError });
+      return;
+    }
+    if (msg.type === "event") {
+      // Something happened in Firefox (an agent handed a tab to the user, ...): run the user's hooks.
+      if (typeof msg.event !== "string" || !/^[a-z][a-z0-9._-]{0,63}$/.test(msg.event)) return;
+      log("event", msg.event, msg.data?.tabId ?? "");
+      dispatchEvent(msg.event, msg.data && typeof msg.data === "object" ? msg.data : {}, { bin: BIN_WRAPPER, log }).catch((err) => log("hooks failed", err.message));
       return;
     }
     if (msg.type === "response") {

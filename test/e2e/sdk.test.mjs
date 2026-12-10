@@ -4,6 +4,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import path from "node:path";
 import { isolatedEnv, startSite, startFirefox, mcpClient, cli, cliInput, sleep } from "./harness.mjs";
 
 let site, firefox, A, B, env;
@@ -431,9 +432,94 @@ test("handoff waits and times out cleanly; the card is drawn in the page", async
   });
   assert.match(shot.text, /timeout/);
   assert.equal(shot.images.length, 1);
-  const r = (await A.call("handoff", { message: "x", timeoutMs: 800 })).json;
+  const res = await A.call("handoff", { message: "x", timeoutMs: 800 }, { allowError: true });
+  assert.ok(res.isError, "a hand-off that didn't continue is an error result");
+  const r = res.json;
   assert.equal(r.continued, false);
   assert.equal(r.outcome, "timeout");
+});
+
+test("handoff answers in rounds: waiting, resumed, guarded, listed, and hooks run", async () => {
+  // A hook that records every event it gets.
+  const hooksDir = path.join(env.XDG_CONFIG_HOME, "browse-firefox");
+  fs.mkdirSync(hooksDir, { recursive: true });
+  const record = path.join(hooksDir, "events.log");
+  fs.writeFileSync(path.join(hooksDir, "hooks.json"), JSON.stringify({ hooks: { "*": [{ command: `cat >> "${record}"; echo >> "${record}"` }] } }));
+  process.env.BROWSE_FIREFOX_SOCKET = firefox.socket;
+  const { rpc } = await import("../../src/client.mjs");
+
+  await A.call("navigate", { url: `${site.origin}/index.html` });
+  const first = (await A.call("handoff", { message: "Sign in to the fixture, then click Continue.", waitSeconds: 1, timeoutSeconds: 60 })).json;
+  assert.equal(first.outcome, "waiting");
+  assert.match(first.next, /Call handoff again/);
+  const listed = (await A.call("tabs", { action: "list" })).json.tabs.find((t) => t.tabId === first.tabId);
+  assert.equal(listed.handoff.message, "Sign in to the fixture, then click Continue.");
+  assert.equal((await A.call("status")).json.handoffs.length, 1);
+  const guarded = await A.call("click", { target: "Sign in" }, { allowError: true });
+  assert.ok(guarded.isError);
+  assert.match(guarded.text, /handoff_pending/);
+  assert.ok((await A.call("snapshot")).text.includes("Welcome"), "reading still works");
+
+  const second = (await A.call("handoff", { message: "Sign in to the fixture, then click Continue.", waitSeconds: 1 })).json;
+  assert.equal(second.outcome, "waiting");
+  assert.equal(second.handoffId, first.handoffId, "the same hand-off continues");
+  assert.equal(second.resumed, true);
+
+  // It ends while no call is waiting; the next call collects the ending.
+  await rpc("handoff.cancel", { tabId: first.tabId }, { launch: false });
+  const third = await A.call("handoff", { message: "Sign in to the fixture, then click Continue." }, { allowError: true });
+  assert.ok(third.isError);
+  assert.equal(third.json.outcome, "cancelled");
+  assert.equal(third.json.handoffId, first.handoffId);
+  assert.ok(!(await A.call("tabs", { action: "list" })).json.tabs.find((t) => t.tabId === first.tabId).handoff);
+
+  for (let i = 0; i < 50 && !(fs.existsSync(record) && fs.readFileSync(record, "utf8").includes("handoff.end")); i++) await sleep(100);
+  const events = fs.readFileSync(record, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const start = events.find((e) => e.event === "handoff.start");
+  assert.equal(start.message, "Sign in to the fixture, then click Continue.");
+  assert.equal(start.tabId, first.tabId);
+  assert.equal(start.origin, site.origin);
+  assert.equal(events.find((e) => e.event === "handoff.end").outcome, "cancelled");
+  assert.equal(events.filter((e) => e.event === "handoff.start").length, 1, "rejoining doesn't start a second hand-off");
+  const show = await cli(env, "show").catch((e) => e.stderr);
+  assert.match(show, /isn't waiting|No tab is waiting/);
+  fs.rmSync(path.join(hooksDir, "hooks.json"));
+});
+
+test("named tabs: reopening a name returns the same tab, names work as tabId, keepOpen survives cleanup", async () => {
+  const a = (await A.call("tabs", { action: "new", name: "work-mail", keepOpen: true, url: `${site.origin}/page2.html` })).json;
+  assert.equal(a.name, "work-mail");
+  assert.equal(a.keepOpen, true);
+  const again = (await A.call("tabs", { action: "new", name: "work-mail", url: `${site.origin}/index.html` })).json;
+  assert.equal(again.tabId, a.tabId);
+  assert.equal(again.existing, true);
+  assert.match(again.url, /page2/, "not navigated");
+  assert.match((await A.call("snapshot", { tabId: "work-mail" })).text, /Page Two/);
+  assert.match((await A.call("snapshot", { tabId: String(a.tabId) })).text, /Page Two/, "numeric strings work too");
+  await A.call("tabs", { action: "cleanup", olderThanMinutes: 0 });
+  assert.ok((await A.call("tabs", { action: "list" })).json.tabs.some((t) => t.tabId === a.tabId), "keepOpen tab stayed");
+  const bad = await A.call("snapshot", { tabId: "no-such-tab" }, { allowError: true });
+  assert.match(bad.text, /No open tab is named "no-such-tab"/);
+  assert.deepEqual((await A.call("tabs", { action: "close", tabId: "work-mail" })).json, { closed: a.tabId });
+});
+
+test("upload puts files in a hidden input through the button that opens it", async () => {
+  await A.call("navigate", { url: `${site.origin}/upload.html` });
+  const file = path.join(env.XDG_STATE_HOME, "..", "note.txt");
+  fs.writeFileSync(file, "hello from disk");
+  const r = await A.call("upload", { target: "Choose files", files: [file, { name: "b.json", base64: Buffer.from('{"a":1}').toString("base64") }] });
+  assert.match(r.text, /note\.txt/);
+  const items = await evaluate("[...document.querySelectorAll('#list li')].map(li => li.textContent)");
+  assert.deepEqual(items, ["note.txt 15 text/plain hello from disk", 'b.json 7 application/json {"a":1}']);
+  const viaExecute = await A.call("execute", { code: `await page.locator("#files").setInputFiles({ name: "c.txt", mimeType: "text/plain", buffer: Buffer.from("xyz") }); return page.locator("#list li").textContent()` });
+  assert.match(viaExecute.text, /c\.txt 3 text\/plain xyz/);
+});
+
+test("a target that matches nothing lists the closest elements", async () => {
+  const r = await A.call("click", { target: 'role=button[name="Sign up"]', timeoutMs: 500 }, { allowError: true });
+  assert.ok(r.isError);
+  assert.match(r.text, /Closest button elements/);
+  assert.match(r.text, /button "Sign in" \[ref=e\d+\]/);
 });
 
 // ---------- settings ----------

@@ -72,11 +72,48 @@ const CHALLENGE_PROBE = `(() => {
   return kind ? { kind, recommendation, title: t, url: location.href } : null;
 })()`;
 
+// Firefox's native messaging carries at most 1 MB to the extension, and files travel as base64.
+export const MAX_UPLOAD_BYTES = 700 * 1024;
+const MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", svg: "image/svg+xml", pdf: "application/pdf", txt: "text/plain", csv: "text/csv", json: "application/json", html: "text/html", md: "text/markdown", zip: "application/zip", xml: "application/xml", mp3: "audio/mpeg", mp4: "video/mp4", webm: "video/webm", doc: "application/msword", docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" };
+
+/**
+ * Files for an upload: paths on this machine, or { name, mimeType, buffer | base64 | content } objects
+ * (Playwright's setInputFiles shapes). Returns what the extension needs to build File objects.
+ */
+export function loadFiles(files) {
+  const list = files == null ? [] : Array.isArray(files) ? files : [files];
+  const out = list.map((f) => {
+    if (typeof f === "string") {
+      let stat;
+      try {
+        stat = fs.statSync(f);
+      } catch {
+        throw new BrowseError(`Can't read ${f}: no such file.`, "file_not_found");
+      }
+      if (!stat.isFile()) throw new BrowseError(`${f} isn't a file.`, "file_not_found");
+      if (stat.size > MAX_UPLOAD_BYTES) throw new BrowseError(`${f} is ${stat.size} bytes; uploads through Firefox's native messaging are limited to ${MAX_UPLOAD_BYTES} bytes in total.`, "file_too_large");
+      const name = f.split(/[\\/]/).pop();
+      return { name, mimeType: MIME[name.split(".").pop().toLowerCase()] || "application/octet-stream", base64: fs.readFileSync(f).toString("base64"), lastModified: stat.mtimeMs };
+    }
+    if (!f || typeof f !== "object" || !f.name) throw new BrowseError("Each file is a path, or { name, mimeType, base64 | buffer | content }.", "bad_file");
+    let base64;
+    if (f.base64 != null) base64 = String(f.base64).replace(/^data:[^,]*,/, "").replace(/\s+/g, "");
+    else if (f.buffer != null) base64 = Buffer.from(f.buffer).toString("base64");
+    else if (f.content != null) base64 = Buffer.from(String(f.content), "utf8").toString("base64");
+    else throw new BrowseError(`File ${f.name} has no base64, buffer or content.`, "bad_file");
+    return { name: String(f.name), mimeType: f.mimeType || MIME[String(f.name).split(".").pop().toLowerCase()] || "application/octet-stream", base64 };
+  });
+  const total = out.reduce((n, f) => n + Math.floor((f.base64.length * 3) / 4), 0);
+  if (total > MAX_UPLOAD_BYTES) throw new BrowseError(`These files are ${total} bytes together; uploads through Firefox's native messaging are limited to ${MAX_UPLOAD_BYTES} bytes.`, "file_too_large");
+  return out;
+}
+
 export class Session {
   constructor(name) {
     this.name = name;
     this.currentTabId = null;
     this.snapshots = new Map(); // tabId:frameId -> last snapshot text
+    this.handoffs = new Map(); // tabId -> hand-off id still waiting on the user (resumed by the next handoff call)
     this.allowlist = null;
   }
 
@@ -89,8 +126,14 @@ export class Session {
   }
 
   async resolveTab(tabId, { create = true } = {}) {
-    if (tabId != null) {
-      this.currentTabId = Number(tabId);
+    if (tabId != null && tabId !== "") {
+      if (typeof tabId === "number" || /^\s*\d+\s*$/.test(String(tabId))) {
+        this.currentTabId = Number(tabId);
+        return this.currentTabId;
+      }
+      // A name an agent gave the tab ("work-mail").
+      const info = await this.call("tab.info", { tabId: String(tabId).trim() });
+      this.currentTabId = info.tabId;
       return this.currentTabId;
     }
     if (this.currentTabId != null) {
@@ -195,6 +238,10 @@ export class Page {
           continue;
         }
         if (RETRYABLE.has(err.code)) err.message = `${err.message} (after waiting ${timeout}ms)`;
+        if (err.code === "not_found" && args?.target != null) {
+          const hint = await this._call("dom", { frameId: frameId ?? this.frameId, op: "nearMisses", args: { target: args.target } }).catch(() => "");
+          if (hint) err.message += hint;
+        }
         throw err;
       }
     }
@@ -355,6 +402,9 @@ export class Page {
   }
   dblclick(sel, o) {
     return this.locator(sel).dblclick(o);
+  }
+  setInputFiles(sel, files, o) {
+    return this.locator(sel).setInputFiles(files, o);
   }
   fill(sel, v, o) {
     return this.locator(sel).fill(v, o);
@@ -531,6 +581,10 @@ export class Locator {
   }
   dispatchEvent(type) {
     return this._act("dispatchEvent", { type });
+  }
+  /** Put files in a file input (or the one a button/label/dropzone stands for). Paths, or { name, mimeType, buffer }. */
+  setInputFiles(files, o = {}) {
+    return this._act("setFiles", { files: loadFiles(files) }, o);
   }
   count() {
     return this._query("count");

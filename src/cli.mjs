@@ -22,17 +22,23 @@ function parseFlags(args) {
 
 const HELP = `browse-firefox ${VERSION} — let AI agents use your real Firefox
 
-  install [--agents opencode,claude,codex,cursor] [--no-agents]
+  install [--agents opencode,claude,codex,cursor] [--no-agents] [--no-hooks]
                        Register the native host with Firefox, add the MCP server to your agents, build the .xpi
   uninstall            Undo install (keeps secrets)
   doctor               Check the setup
   status               Firefox/extension status and agent tabs
   reload               Reload the extension from disk (after updating) and restart the relay
-  mcp                  Run the MCP server on stdio (what agents start)
+  mcp [--tools plain|execute|all]
+                       Run the MCP server on stdio (what agents start); --tools picks the tool surface
   exec <code>|--file f Run a Playwright-style script (same as the execute tool) [--session name]
   snapshot [url]       Print a page snapshot (navigates first when a url is given)
   screenshot <out.png> [url]
   tabs                 List agent and lent tabs
+  show [tabId]         Bring a tab that waits on you (a hand-off) to the front; the newest one by default
+  hooks [list]         Show the hooks the relay runs on events (handoff.start, handoff.end, tab.lent, tab.returned)
+  hooks init [--force] Write a starter hooks.json: a notification and a sound when an agent needs you
+  hooks test [event]   Run the hooks for an event with sample data (default handoff.start)
+  hooks events         Print recent events (the relay logs every event, hooks or not)
   settings get | set key=value ...
   secrets list | add <name> --origin https://site [--origin ...] [--totp] | remove <name>
   build                Zip the extension into dist/*.xpi (unsigned)
@@ -79,7 +85,7 @@ async function main() {
     case "host":
       return (await import("./host.mjs")).runHost();
     case "mcp":
-      return (await import("./mcp.mjs")).runMcp();
+      return (await import("./mcp.mjs")).runMcp({ tools: flags.tools ?? process.env.BROWSE_FIREFOX_TOOLS });
     case "install":
       return console.log(await (await import("./install.mjs")).install(flags));
     case "uninstall":
@@ -108,6 +114,37 @@ async function main() {
         if (h?.ok && h.pid !== before.pid) return console.log(`Reloaded: extension ${h.extension}, relay ${h.version} (pid ${h.pid})`);
       }
       throw new Error("The extension didn't come back within 20s. Check about:addons.");
+    }
+    case "show": {
+      const { rpc } = await import("./client.mjs");
+      const r = await rpc("handoff.focus", { tabId: flags._[0] ?? flags.tab }, { launch: false });
+      if (flags.json) return console.log(JSON.stringify(r, null, 2));
+      return console.log(`Tab ${r.tabId} is in front: ${r.url}${r.handoff?.message ? `\n  waiting on you: ${r.handoff.message}` : ""}`);
+    }
+    case "hooks": {
+      const h = await import("./hooks.mjs");
+      const sub = flags._[0] || "list";
+      if (sub === "init") {
+        const r = h.initHooks({ force: !!flags.force });
+        return console.log(r.created ? `Wrote ${r.file}${r.copied.length ? `\nScripts: ${r.copied.join(", ")}` : ""}\nTry it: browse-firefox hooks test` : `${r.file} already exists (pass --force to replace it).${r.copied.length ? `\nAdded scripts: ${r.copied.join(", ")}` : ""}`);
+      }
+      if (sub === "test") {
+        const event = flags._[1] || "handoff.start";
+        const { BIN_WRAPPER } = await import("./paths.mjs");
+        const list = h.hooksFor(event);
+        if (!list.length) return console.log(`No hooks for ${event} in ${h.HOOKS_FILE}. Run \`browse-firefox hooks init\` for a starter set.`);
+        const results = await h.dispatchEvent(event, h.sampleEvent(event), { bin: BIN_WRAPPER });
+        return console.log(JSON.stringify({ event, results }, null, 2));
+      }
+      if (sub === "events") {
+        let lines = [];
+        try {
+          lines = fs.readFileSync(h.EVENTS_LOG, "utf8").trim().split("\n");
+        } catch {}
+        return console.log(lines.slice(-Number(flags.n || 20)).join("\n") || "No events yet.");
+      }
+      const cfg = h.readHooks();
+      return console.log(JSON.stringify({ file: cfg.file, exists: cfg.exists, error: cfg.error, events: h.EVENTS, hooks: cfg.hooks, eventsLog: h.EVENTS_LOG }, null, 2));
     }
     case "tabs": {
       const { rpc } = await import("./client.mjs");

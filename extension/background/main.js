@@ -8,7 +8,9 @@ import { loadSettings, settings, updateSettings, describeSettings } from "./sett
 import * as tabs from "./tabs.js";
 import { loadPolicies, setAllowlist, getAllowlist, isAllowed, blockedLog } from "./policy.js";
 import { navigate, waitForLoadState, sendToContent, evaluate, screenshot, listFrames, ensureInjected } from "./dom.js";
-import { startHandoff, finishHandoff, pendingHandoff } from "./handoff.js";
+import { startHandoff, finishHandoff, pendingHandoff, pendingHandoffs, focusHandoff } from "./handoff.js";
+import { setEventSink, emit } from "./events.js";
+import { settleForSnapshot } from "./settle.js";
 import { startCapture, stopCapture, captureStatus, stopCapturesForSession } from "./network.js";
 import { startRecording, stopRecording, recordingStatus } from "./recording.js";
 
@@ -77,8 +79,10 @@ browser.browserAction.onClicked.addListener(async (tab) => {
   const entry = tabs.registry.get(tab.id);
   if (!entry) {
     await tabs.tagTab(tab.id, { session: null, kind: "lent" });
+    emit("tab.lent", { tabId: tab.id, url: tab.url, title: tab.title });
     return;
   }
+  emit("tab.returned", { tabId: tab.id, url: tab.url, title: tab.title, kind: entry.kind, session: entry.session });
   // Take the tab back: lent tabs return to you; agent tabs become yours and leave the agent group.
   await tabs.untagTab(tab.id);
   if (entry.kind === "agent" && tab.groupId != null && tab.groupId !== -1 && browser.tabs.ungroup) await browser.tabs.ungroup([tab.id]).catch(() => {});
@@ -87,8 +91,33 @@ browser.browserAction.onClicked.addListener(async (tab) => {
 
 // ---------- methods the relay can call ----------
 
+/** A tab id: a number, a numeric string ("12"), or the name an agent gave the tab ("work-mail"). */
+function tabIdOf(value) {
+  if (typeof value === "number") return value;
+  const raw = String(value ?? "").trim();
+  if (/^\d+$/.test(raw)) return Number(raw);
+  const named = raw ? tabs.findNamed(raw) : null;
+  if (named == null) {
+    const e = new Error(raw ? `No open tab is named "${raw}". Open it with tabs {action:"new", name:"${raw}", url}.` : "No tab given.");
+    e.code = "tab_not_available";
+    throw e;
+  }
+  return named;
+}
+
+// Input that would fight the user while they finish a hand-off in the same tab.
+const INPUT_OPS = new Set(["click", "fill", "type", "press", "selectOption", "setChecked", "hover", "mouseClick", "submit", "scroll", "typeSecret", "setFiles"]);
+
+function refuseDuringHandoff(tabId, what) {
+  const h = pendingHandoff(tabId);
+  if (!h) return;
+  const e = new Error(`Tab ${tabId} is handed to the user ("${h.message}"), so ${what} would get in their way. Call handoff again on this tab to keep waiting for them, or read the page with snapshot.`);
+  e.code = "handoff_pending";
+  throw e;
+}
+
 async function withTab(params, fn) {
-  const tabId = Number(params.tabId);
+  const tabId = tabIdOf(params.tabId);
   tabs.requireTab(tabId, params.session);
   await tabs.busy(tabId, +1);
   try {
@@ -116,6 +145,7 @@ const methods = {
       tabGroupError: tabs.groupDiagnostics.lastError || undefined,
       settings: { ...settings },
       tabs: await tabs.listTabs(session),
+      handoffs: pendingHandoffs(),
       lentTabs: (await tabs.listTabs()).filter((t) => t.kind === "lent"),
       allowlist: session ? getAllowlist(session) : undefined,
       recentlyBlocked: blockedLog.slice(-5),
@@ -124,9 +154,32 @@ const methods = {
   async "tabs.list"({ session, all }) {
     return all ? tabs.listTabs() : tabs.listTabs(session);
   },
-  async "tabs.new"({ session, url, waitUntil, timeoutMs }) {
+  async "tabs.new"({ session, url, waitUntil, timeoutMs, name, keepOpen }) {
+    if (name != null) {
+      name = String(name).trim();
+      if (!/^[A-Za-z][\w.-]{0,63}$/.test(name)) {
+        const e = new Error(`Tab names start with a letter and use letters, digits, "-", "_" or "." (got "${name}").`);
+        e.code = "bad_name";
+        throw e;
+      }
+      const existing = tabs.findNamed(name);
+      if (existing != null) {
+        // Reopening a name returns the tab it already names, without navigating it.
+        const entry = tabs.registry.get(existing);
+        if (entry.kind === "agent" && entry.session !== session) {
+          entry.session = session;
+          await tabs.persist(existing);
+        }
+        if (keepOpen && !entry.keepOpen) {
+          entry.keepOpen = true;
+          await tabs.persist(existing);
+        }
+        tabs.touch(existing);
+        return { ...(await tabs.describeTab(existing)), existing: true };
+      }
+    }
     checkAllowed(session, url);
-    const tab = await tabs.openAgentTab(session, "about:blank");
+    const tab = await tabs.openAgentTab(session, "about:blank", { name, keepOpen });
     // Let the initial about:blank settle, or a navigation right after can abort it (and vice versa).
     await waitForLoadState(tab.id, { timeoutMs: 3000 }).catch(() => {});
     if (!url || url === "about:blank") return tabs.describeTab(tab.id);
@@ -134,7 +187,7 @@ const methods = {
     return { ...(await tabs.describeTab(tab.id)), navigation: nav.event, loadTimedOut: nav.timedOut || undefined };
   },
   async "tabs.close"(params) {
-    const tabId = Number(params.tabId);
+    const tabId = tabIdOf(params.tabId);
     const entry = tabs.requireTab(tabId, params.session);
     if (entry.kind === "lent") {
       await tabs.untagTab(tabId);
@@ -182,12 +235,18 @@ const methods = {
   "tab.info": (p) => withTab(p, (tabId) => tabs.describeTab(tabId)),
   "tab.navigate": (p) =>
     withTab(p, async (tabId) => {
+      refuseDuringHandoff(tabId, "navigating");
       if (p.action === "goto") checkAllowed(p.session, p.url);
       return navigate(tabId, p.action || "goto", p);
     }),
   "tab.waitForLoad": (p) => withTab(p, (tabId) => waitForLoadState(tabId, p)),
   "tab.frames": (p) => withTab(p, (tabId) => listFrames(tabId)),
-  dom: (p) => withTab(p, (tabId) => sendToContent(tabId, p.frameId ?? 0, p.op, p.args || {})),
+  dom: (p) =>
+    withTab(p, async (tabId) => {
+      if (INPUT_OPS.has(p.op)) refuseDuringHandoff(tabId, `${p.op}`);
+      if (p.op === "snapshot" && !p.args?.noSettle) await settleForSnapshot(tabId, p.frameId ?? 0);
+      return sendToContent(tabId, p.frameId ?? 0, p.op, p.args || {});
+    }),
   evaluate: (p) => withTab(p, (tabId) => evaluate(tabId, p.frameId ?? 0, p)),
   screenshot: (p) =>
     withTab(p, async (tabId) => {
@@ -199,8 +258,13 @@ const methods = {
         await sendToContent(tabId, 0, "labels.hide", {}).catch(() => {});
       }
     }),
-  handoff: (p) => withTab(p, (tabId) => startHandoff({ tabId, message: p.message, timeoutMs: p.timeoutMs })),
+  handoff: (p) => withTab(p, (tabId) => startHandoff({ tabId, message: p.message, timeoutMs: p.timeoutMs, waitMs: p.waitMs, resumeId: p.resumeId })),
   "handoff.cancel": (p) => withTab(p, async (tabId) => ({ cancelled: finishHandoff(tabId, "cancelled") })),
+  // For the CLI (`browse-firefox show`) and hooks: bring a tab that waits on the user to the front.
+  "handoff.focus": (p) => focusHandoff(p.tabId),
+  async "handoff.list"() {
+    return { handoffs: pendingHandoffs() };
+  },
   async "network.start"(p) {
     for (const id of p.tabIds || []) tabs.requireTab(Number(id), p.session);
     return startCapture({ session: p.session, tabIds: (p.tabIds || []).map(Number), bodies: p.bodies, urlFilter: p.urlFilter });
@@ -278,6 +342,9 @@ function connect(force = false) {
     return;
   }
   const current = port;
+  setEventSink((event) => {
+    if (port === current) current.postMessage(event);
+  });
   current.onMessage.addListener(async (msg) => {
     if (msg?.type === "hello-ack") {
       host.connected = true;

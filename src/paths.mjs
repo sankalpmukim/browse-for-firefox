@@ -15,9 +15,11 @@ export const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"
 
 export const DATA_DIR = path.join(xdg("XDG_DATA_HOME", ".local/share"), "browse-firefox");
 export const STATE_DIR = path.join(xdg("XDG_STATE_HOME", ".local/state"), "browse-firefox");
+export const CONFIG_DIR = path.join(xdg("XDG_CONFIG_HOME", ".config"), "browse-firefox");
 export const SOCKET = process.env.BROWSE_FIREFOX_SOCKET || path.join(DATA_DIR, "relay.sock");
 export const SECRETS_FILE = path.join(DATA_DIR, "secrets.json");
 export const HOST_WRAPPER = path.join(DATA_DIR, "native-host.sh");
+export const BIN_WRAPPER = path.join(DATA_DIR, "bin", "browse-firefox");
 export const LOG_FILE = path.join(STATE_DIR, "host.log");
 export const OUTPUT_DIR = process.env.BROWSE_FIREFOX_OUTPUT_DIR || path.join(os.tmpdir(), "browse-firefox");
 

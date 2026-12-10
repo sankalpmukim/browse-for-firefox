@@ -17,10 +17,14 @@ Code, Codex, Cursor and any other MCP client. Agents can:
 - hand a tab back to you when only a human can continue (a login, a 2FA prompt, a CAPTCHA, a payment)
 
 > **Heavily inspired by [opencode's browse](https://github.com/anomalyco/browse)**, but built for Firefox.
-> Upstream browse is Chromium-only by design: it drives the browser through `chrome.debugger` and the Chrome DevTools
-> Protocol. Firefox has neither, so this is an independent, Firefox-native rebuild of the same idea. It keeps the same
-> workflow, the same tool names where possible and the same safety model. It is not affiliated with Anomaly or Mozilla.
-> **If you use a Chromium browser, use upstream browse.**
+> Upstream browse started Chromium-only: it drives the browser through `chrome.debugger` and the Chrome DevTools
+> Protocol, which Firefox extensions don't have. This is an independent, Firefox-native rebuild of the same idea. It
+> keeps the same workflow, the same tool names where possible and the same safety model. It is not affiliated with
+> Anomaly or Mozilla. **If you use a Chromium browser, use upstream browse.**
+>
+> Since v0.3 upstream can also drive Firefox directly over WebDriver BiDi (beta). That mode restarts Firefox with
+> remote control on, shows the robot icon in the address bar, and pages see `navigator.webdriver = true`. This extension
+> runs inside your normal Firefox instead, with no remote-control port.
 
 ---
 
@@ -32,6 +36,7 @@ Code, Codex, Cursor and any other MCP client. Agents can:
 - [Tools](#tools)
 - [Scripting with `execute`](#scripting-with-execute)
 - [Settings](#settings)
+- [Hooks](#hooks)
 - [How it works](#how-it-works)
 - [Security](#security)
 - [Compared with upstream browse (Chromium)](#compared-with-upstream-browse-chromium)
@@ -104,9 +109,10 @@ Start a new agent session, so it loads the new MCP server, and ask it something 
 - **Read pages** as a compact accessibility snapshot. The snapshot lists landmarks, headings, text, link targets and
   controls, each control with a ref such as `[ref=e12]`. Snapshots reach into iframes (by frame), open shadow roots and
   closed shadow roots.
-- **Act** with click, fill, type, press, select, check, hover and scroll. Targets are refs, CSS selectors, `text=…`,
+- **Act** with click, fill, type, press, select, check, hover, scroll and upload. Targets are refs, CSS selectors, `text=…`,
   `role=button[name="Save"]`, or plain visible text such as `Sign in`. Actions wait for the element to appear and
-  check that nothing covers it. Each action reports what changed on the page since the last snapshot.
+  check that nothing covers it. Each action reports what changed on the page since the last snapshot. When a target
+  matches nothing, the error lists the closest elements on the page, with refs.
 - **Script multi-step flows** with a Playwright-style API (`page.getByRole(...).click()`, `waitForURL`, locators,
   `screenshot()`). See [`execute`](#scripting-with-execute).
 - **See** through screenshots of the viewport, the full page, one element, or with ref labels drawn on every
@@ -114,6 +120,9 @@ Start a new agent session, so it loads the new MCP server, and ask it something 
 - **Record** a tab to WebM, and **capture network traffic** to a redacted HAR that can include response bodies.
 - **Read console output** and uncaught errors (opt-in).
 - **Hand off to you** for logins, 2FA, passkeys, CAPTCHAs and payments, then continue once you click **Continue**.
+  A hand-off can also run your own [hooks](#hooks), such as a sound and a macOS notification.
+- **Reuse a tab by name** across runs (`tabs {action: "new", name: "work-mail", keepOpen: true}`), then pass the name
+  anywhere a `tabId` goes.
 - **Use your stored secrets** (passwords, API keys, TOTP codes) without ever seeing them. The secret is typed only
   into a field on the origins you allowed.
 - **Stay in bounds** with per-session domain allowlists that Firefox enforces itself.
@@ -143,6 +152,8 @@ Start a new agent session, so it loads the new MCP server, and ask it something 
   - A small card in the page shows the agent's message and the site's origin.
   - Do the human part, then click **Continue** on the card or on the toolbar button.
   - Only a real click counts, so the page can't fake it. The agent then verifies the result itself.
+  - The agent can't type, click or navigate in that tab until you're done; it can still read it.
+  - Your [hooks](#hooks) run too: `browse-firefox install` sets up a notification and a sound.
 - **Taking over an agent's tab.** Click the toolbar button on it. The tab becomes yours and leaves the agent group.
 
 ---
@@ -162,17 +173,34 @@ Start a new agent session, so it loads the new MCP server, and ask it something 
 | `screenshot` | Viewport, `fullPage`, an element (`target`), or `labels: true` to draw clickable ref labels. Can save to `path`. |
 | `evaluate` | Run JS in the page. Uses the isolated world by default; `world: "page"` runs in the page's own world. |
 | `execute` | A Playwright-style script for multi-step flows. |
-| `handoff` | Hand the tab to the user and wait for Continue. |
+| `handoff` | Hand the tab to the user and wait for Continue, in rounds of about 45 s (see [Hand-offs and client timeouts](#hand-offs-and-client-timeouts)). |
+| `upload` | Put files (paths on this machine, or inline base64) into a file input, or the button or label that opens it. Up to 700 KB in total. |
 | `network` | `start`, `status`, `stop` or `cancel` a HAR capture. `bodies: true` also stores response bodies. |
 | `recording` | `start`, `status`, `stop` or `cancel` a WebM recording of a tab. |
 | `console` | `start`, `read` or `stop` console and error capture. |
 | `secrets` | `list` the user's stored secrets (names and origins only), or `type` one into a field. |
 | `session_allowlist` | Restrict where this session's tabs may navigate. |
-| `tabs` | `list`, `new`, `select`, `close`, `adopt` (a lent tab), `cleanup`. |
+| `tabs` | `list`, `new` (optionally `name` and `keepOpen`), `select`, `close`, `adopt` (a lent tab), `cleanup`. The list shows a waiting hand-off on its tab. |
 | `settings`, `status` | Read or change settings; check the connection and see which tabs agents can use. |
 
 The MCP server also sends agents a short usage guide when they connect: inspect, act, then verify; hand off instead of
 solving CAPTCHAs; never retry-loop a blocked site.
+
+`browse-firefox mcp --tools plain|execute|all` (or `BROWSE_FIREFOX_TOOLS`) picks what a client gets: the plain tools,
+just `execute` with `status`, `tabs`, `handoff` and `settings`, or everything (the default).
+
+### Hand-offs and client timeouts
+
+MCP clients stop waiting on a single tool call after a while: OpenCode and Codex give up after about 60 seconds by
+default. A hand-off that waits for you in one call would time out long before you finish a login. So `handoff` waits in
+rounds: each call waits up to `waitSeconds` (45 by default; `BROWSE_FIREFOX_HANDOFF_WAIT_SECONDS` changes it) and then
+answers `outcome: "waiting"` while the card stays up. The agent calls `handoff` again on the same tab and picks up the
+same hand-off. If you click Continue between two calls, the next call gets `continued` right away. The whole hand-off
+still times out after `timeoutSeconds` (600 by default).
+
+Inside `execute`, `handoff()` waits one round and then throws `handoff_waiting`. The agent then calls the `handoff` tool
+to keep waiting, and continues in a new `execute` call. Clients that send a progress token also get a progress
+notification every 10 seconds while a call waits.
 
 ---
 
@@ -197,10 +225,10 @@ These globals are available:
 | | Actions: `click`, `fill`, `type`, `press`, `selectOption`, `check`, `hover` |
 | | Other: `evaluate`, `content`, `screenshot`, `frames()`, `keyboard`, `mouse` |
 | Locators | Chaining: `.first()`, `.last()`, `.nth()`, `.filter({hasText, has, visible})`, `.locator()` |
-| | Actions: `.click()`, `.fill()`, `.pressSequentially()`, `.press()`, `.check()`, `.selectOption()`, `.scrollIntoViewIfNeeded()` |
+| | Actions: `.click()`, `.fill()`, `.pressSequentially()`, `.press()`, `.check()`, `.selectOption()`, `.setInputFiles()`, `.scrollIntoViewIfNeeded()` |
 | | Reads and waits: `.textContent()`, `.innerText()`, `.inputValue()`, `.getAttribute()`, `.count()`, `.all()`, `.isVisible()`, `.waitFor()`, `.boundingBox()`, `.evaluate()`, `.screenshot()` |
 | `context` | `pages()`, `newPage()` |
-| Helpers | `snapshot({find, diff})`, `ref("e12")`, `handoff(message, {start, timeoutMs})`, `secrets.type(locator, name)`, `sleep(ms)` |
+| Helpers | `snapshot({find, diff})`, `ref("e12")`, `handoff(message, {start, timeoutMs, waitMs})`, `secrets.type(locator, name)`, `sleep(ms)` |
 | `state` | An object that persists between `execute` calls |
 
 How scripts behave:
@@ -224,10 +252,12 @@ immediately.
 | --- | --- |
 | Where agents open their tabs | In your window, in the background (default) · in a separate window of their own |
 | Grouping | One "Agents" group per window (default) · one group per agent session · no grouping |
+| Collapse agent groups | Auto (default): fold them away unless you're on one of their tabs · off: leave each group as you set it |
 | Close idle agent tabs after | 10 min (default) · 30 · 60 · never |
 | Agent cursor | Off (default) · show where agents click (pages can detect it) |
 | Human-like input | On (default): paced typing and scrolling · off: full speed |
 | Hand-off notifications | On (default) · card in the page only |
+| Sound from agent tabs | Unmuted (default) · mute the tabs agents open (browse unmutes them if you take them over) |
 
 Environment variables (set them where your agent starts):
 
@@ -238,6 +268,55 @@ Environment variables (set them where your agent starts):
 | `BROWSE_FIREFOX_OUTPUT_DIR` | Where HARs and recordings are written (default: `$TMPDIR/browse-firefox`) |
 | `BROWSE_FIREFOX_CHALLENGE_WAIT_MS` | How long to wait for a bot check that clears itself (default 15000) |
 | `BROWSE_FIREFOX_EXECUTE_SLICE_MS` | Longest synchronous run allowed inside `execute` (default 2000) |
+| `BROWSE_FIREFOX_HANDOFF_WAIT_SECONDS` | How long one `handoff` call waits before answering `waiting` (default 45) |
+| `BROWSE_FIREFOX_TOOLS` | `plain`, `execute` or `all` (default): the tools this MCP server lists |
+| `BROWSE_FIREFOX_HOOKS` | Use another hooks file instead of `~/.config/browse-firefox/hooks.json` |
+
+---
+
+## Hooks
+
+The relay runs your commands when something happens in Firefox. Use them to get a sound when an agent needs you, to
+ping your phone, to log hand-offs, or to start any other automation.
+
+`browse-firefox install` (or `browse-firefox hooks init`) writes `~/.config/browse-firefox/hooks.json`. On macOS the
+starter hook shows a notification through AppleScript and plays the Glass sound when a hand-off starts. On Linux it
+uses `notify-send` and `paplay`. Try it with `browse-firefox hooks test`.
+
+```json
+{
+  "hooks": {
+    "handoff.start": [{ "command": "~/.config/browse-firefox/hooks/notify-macos.sh", "timeoutSeconds": 30 }],
+    "handoff.end": [{ "command": "~/.config/browse-firefox/hooks/notify-macos.sh" }],
+    "*": [{ "command": "cat >> ~/browse-events.jsonl" }]
+  }
+}
+```
+
+| Event | When | Data |
+| --- | --- | --- |
+| `handoff.start` | An agent hands a tab to you | `tabId`, `handoffId`, `message`, `url`, `origin`, `title`, `session` |
+| `handoff.end` | You click Continue, or it times out, is cancelled or its tab closes | the same, plus `outcome` and `waitedMs` |
+| `tab.lent` | You lend a tab with the toolbar button | `tabId`, `url`, `title` |
+| `tab.returned` | You take a tab back with the toolbar button | `tabId`, `url`, `title`, `kind`, `session` |
+| `*` | Every event | |
+
+Each command runs through `/bin/sh` and gets the event as JSON on stdin. It also gets the event as environment
+variables: `BROWSE_EVENT`, `BROWSE_TAB_ID`, `BROWSE_HANDOFF_ID`, `BROWSE_HANDOFF_MESSAGE`, `BROWSE_URL`, `BROWSE_ORIGIN`,
+`BROWSE_TITLE`, `BROWSE_OUTCOME`, `BROWSE_WAITED_MS`, `BROWSE_SESSION` and `BROWSE_EVENT_JSON`. `BROWSE_FIREFOX_BIN` is
+the path to the CLI. Hooks for one event run in parallel, and a hook is stopped after `timeoutSeconds` (default 30).
+Results go to the relay log. Every event, whether or not it has a hook, is also appended to
+`~/.local/state/browse-firefox/events.jsonl` (`browse-firefox hooks events` prints the latest).
+
+Tune the starter macOS hook in its command, for example
+`BROWSE_HOOK_SOUND=Ping BROWSE_HOOK_SAY=1 ~/.config/browse-firefox/hooks/notify-macos.sh`. `BROWSE_HOOK_SOUND` takes a
+name from `/System/Library/Sounds`, a file path or `none`, and `BROWSE_HOOK_SAY=1` also reads it out loud. With
+[`terminal-notifier`](https://github.com/julienXX/terminal-notifier) installed, clicking the notification runs
+`browse-firefox show`, which brings the waiting tab to the front.
+
+> **Hand-off messages are written by the agent.** Treat them as untrusted text: quote the variables, and never paste
+> them into a shell command, `eval`, or AppleScript source. The starter hook passes the message to `osascript` as an
+> argument for this reason.
 
 ---
 
@@ -329,6 +408,8 @@ This Firefox version compares as follows:
 | Recording | MP4/WebM, plus a flight recorder | WebM with no ffmpeg needed; no flight recorder |
 | Transport | WebSocket on port 19988, plus pairing | Native messaging and a private socket: **no port, no pairing** |
 | Hand-offs, lending tabs, tab groups, secrets, challenge detection | ✓ | ✓ |
+| Hand-off hooks (scripts on hand-off, e.g. a sound) | `browse show` for your own notifier | `hooks.json` with a macOS/Linux starter, plus `browse-firefox show` |
+| Named tabs, `keepOpen`, uploads, closest-element hints, `--tools` | ✓ | ✓ (ported from upstream 0.1–0.4) |
 | Install | Store extension and an auto-updating binary | Local checkout today; AMO listing planned |
 
 ---
@@ -352,10 +433,13 @@ This Firefox version compares as follows:
 ## CLI
 
 ```
-browse-firefox install [--agents opencode,claude,codex,cursor] [--no-agents]
+browse-firefox install [--agents opencode,claude,codex,cursor] [--no-agents] [--no-hooks]
 browse-firefox uninstall                  # removes the host and agent entries; keeps your secrets
 browse-firefox doctor                     # checks every piece of the setup
 browse-firefox status | tabs
+browse-firefox show [tabId]               # bring the tab that waits on you to the front
+browse-firefox hooks [list] | init [--force] | test [event] | events
+browse-firefox mcp [--tools plain|execute|all]
 browse-firefox reload                     # reload the extension from disk after updating; restarts the relay
 browse-firefox exec 'await page.goto("https://example.com"); return await page.title()'
 browse-firefox exec --file flow.js --session work
@@ -434,7 +518,9 @@ extension/
     policy.js              per-session allowlists (blocking webRequest)
     network.js             HAR capture (filterResponseData for bodies), redaction
     recording.js           captureTab → canvas → MediaRecorder (WebM)
-    handoff.js             hand-off card, notifications, Continue
+    handoff.js             hand-off card, notifications, Continue, waiting in rounds
+    events.js              events sent to the relay for hooks
+    settle.js              wait for network and DOM quiet before a page's first snapshot
     settings.js            settings storage and validation
   content/agent.js         page agent: snapshot, locators, input, card, labels, console capture
   options/                 settings page
@@ -447,6 +533,8 @@ src/
   client.mjs               socket client; starts Firefox when needed
   install.mjs              install, uninstall, doctor, build, sign
   secrets.mjs              site secrets and TOTP
+  hooks.mjs                hooks.json: run commands on events, event log
+hooks/                     starter hook scripts (notify-macos.sh, notify-linux.sh)
   paths.mjs                file locations
 test/
   unit.test.mjs            unit tests

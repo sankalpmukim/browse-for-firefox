@@ -52,6 +52,13 @@
             </select>
           </label>
           <label class="field">
+            <span>Collapse agent groups</span>
+            <select name="groupCollapse">
+              <option value="auto">Fold them away unless I'm on one of their tabs</option>
+              <option value="off">Leave each group the way I set it</option>
+            </select>
+          </label>
+          <label class="field">
             <span>Close tabs agents haven't touched for</span>
             <select name="idleMinutes">
               <option value="10">10 minutes</option>
@@ -81,6 +88,14 @@
               <option value="false">Only show the card in the page</option>
             </select>
           </label>
+          <label class="field">
+            <span>Sound from agent tabs</span>
+            <select name="muteTabs">
+              <option value="false">Leave agent tabs unmuted</option>
+              <option value="true">Mute the tabs agents open</option>
+            </select>
+          </label>
+          <p class="muted">Want a sound or your own automation when an agent needs you? Run <code>browse-firefox hooks init</code>; see the README's Hooks section.</p>
           <p id="saved" class="muted saved" aria-live="polite"></p>
         </form>
       </section>

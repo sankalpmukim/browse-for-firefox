@@ -1,0 +1,13 @@
+<!doctype html><html><head><title>Upload</title></head><body>
+<h1>Upload</h1>
+<input id="files" type="file" multiple hidden>
+<button id="pick" onclick="document.getElementById('files').click()">Choose files</button>
+<button>Sign in</button><button>Sign out</button>
+<ul id="list"></ul>
+<script>
+document.getElementById('files').addEventListener('change', async (e) => {
+  const list = document.getElementById('list'); list.textContent = '';
+  for (const f of e.target.files) { const li = document.createElement('li'); li.textContent = f.name + ' ' + f.size + ' ' + f.type + ' ' + (await f.text()).slice(0, 20); list.append(li); }
+});
+</script>
+</body></html>

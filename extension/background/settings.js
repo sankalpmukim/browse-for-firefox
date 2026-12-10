@@ -13,6 +13,10 @@ export const DEFAULTS = Object.freeze({
   humanInput: true,
   // System notification when an agent hands a tab to you.
   handoffNotifications: true,
+  // Mute the tabs agents open, so a page an agent visits can't play sound at you.
+  muteTabs: false,
+  // "auto": fold agent groups away unless you are on one of their tabs. "off": leave each group as you set it.
+  groupCollapse: "auto",
 });
 
 const ALLOWED = {
@@ -22,6 +26,8 @@ const ALLOWED = {
   cursor: [true, false],
   humanInput: [true, false],
   handoffNotifications: [true, false],
+  muteTabs: [true, false],
+  groupCollapse: ["auto", "off"],
 };
 
 export const settings = { ...DEFAULTS };

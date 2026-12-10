@@ -4,19 +4,25 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import readline from "node:readline";
-import { Session, Page, snapshotDiff } from "./browser.mjs";
+import { Session, Page, snapshotDiff, loadFiles, MAX_UPLOAD_BYTES } from "./browser.mjs";
 import { createRunner } from "./execute.mjs";
 import { health } from "./client.mjs";
 import { VERSION, outputPath } from "./paths.mjs";
 
 const INSTRUCTIONS = `browse-firefox drives the user's real Firefox (their tabs, logins and extensions) through the browse for Firefox extension.
-Loop: inspect, act, verify. Start with \`navigate\` (opens a background tab in the user's "Agents" tab group), then \`snapshot\` to read the page: it lists headings, text, and controls with refs like [ref=e12]. Act with click/fill/type/press/select_option/check using a ref (or a selector: CSS, text=..., role=button[name="Save"]). Actions report what changed in the page since your last snapshot; verify with snapshot or screenshot before claiming success.
-When only a person can proceed (login, 2FA, passkey, CAPTCHA, payment), call \`handoff\` with what they should do; it waits until they click Continue. Never try to solve CAPTCHAs or retry-loop a blocked site. To use a tab the user already has open, ask them to click the browse toolbar button on it (badge ON) and call tabs {action:"adopt"}.
-\`execute\` runs Playwright-style JS (page.goto, page.getByRole(...).click(), snapshot(), ref("e12"), handoff(), secrets.type()) for multi-step flows in one call.
-Firefox specifics: input events are synthetic (isTrusted=false) because Firefox extensions have no debugger API, so strict anti-bot sites may notice; popups opened by page scripts may be blocked. Network capture can include response bodies.`;
+- \`navigate\` with a url opens a background tab in the user's "Agents" tab group and returns its \`tabId\`; pass it to other tools (they default to your current tab).
+- Loop: inspect, act, verify. \`snapshot\` before acting. Act on its refs (like e12) with click, fill, type, press, select_option, check, hover or upload; a selector (CSS, text=..., role=button[name="Save"]) works too.
+- Actions report what changed since your last snapshot. Verify with snapshot or screenshot before claiming success: a click that returned is not proof.
+- Logins, 2FA, passkeys, CAPTCHAs and payments are for the user: call \`handoff\` with the tab and what to do. It waits in rounds of about 45 s; while it answers outcome "waiting", call it again on the same tab, and don't act in that tab meanwhile.
+- Never try to solve a CAPTCHA (Firefox input here is synthetic) and never retry-loop a blocked site.
+- To reuse a tab across runs, open it with tabs {action:"new", name:"work-mail"} and pass the name as tabId later; keepOpen:true stops idle cleanup closing it.
+- To use a tab the user already has open, ask them to click the browse toolbar button on it (badge ON), then tabs {action:"adopt"}.
+- \`execute\` runs Playwright-style JS (page.goto, page.getByRole(...).click(), setInputFiles, snapshot(), ref("e12"), handoff()) for multi-step flows in one call.
+- Close the tabs you opened when you're done (tabs {action:"close"}).
+- Firefox input events are synthetic (isTrusted=false), so strict anti-bot sites may notice; popups opened by page scripts may be blocked.`;
 
 const target = { type: "string", description: 'Element to act on: a ref from snapshot ("e12"), or a selector: CSS ("#email"), text=Sign in, role=button[name="Save"], xpath=//a, or chained with >>' };
-const tabId = { type: "number", description: "Tab to use (defaults to this session's current tab)" };
+const tabId = { type: ["number", "string"], description: 'Tab id, or a name you gave a tab ("work-mail"). Defaults to your current tab' };
 const frameId = { type: "number", description: "Frame inside the tab (from the snapshot's Frames list). Default 0 = top frame" };
 
 const TOOLS = [
@@ -27,13 +33,15 @@ const TOOLS = [
   },
   {
     name: "tabs",
-    description: 'Manage tabs. action "list" (this session\'s tabs + tabs the user lent), "new" (open a background agent tab), "select" (make tabId current), "close", "adopt" (take over a tab the user lent with the toolbar button; by tabId or targetUrl substring), "cleanup" (close this session\'s tabs idle for olderThanMinutes).',
+    description: 'Manage tabs. action "list" (this session\'s tabs + tabs the user lent; a tab waiting on the user shows its handoff), "new" (open a background agent tab; name and keepOpen optional), "select" (make tabId current), "close", "adopt" (take over a tab the user lent with the toolbar button; by tabId or targetUrl substring), "cleanup" (close this session\'s tabs idle for olderThanMinutes).',
     inputSchema: {
       type: "object",
       properties: {
         action: { type: "string", enum: ["list", "new", "select", "close", "adopt", "cleanup"] },
         tabId,
         url: { type: "string", description: "For new: URL to open" },
+        name: { type: "string", description: 'For new: name the tab ("work-mail") to reuse it by that name. If a tab with this name is open, it is returned as is, without navigating' },
+        keepOpen: { type: "boolean", description: "For new: keep the tab until it's closed explicitly, instead of closing it when idle" },
         targetUrl: { type: "string", description: "For adopt: substring of the lent tab's URL" },
         olderThanMinutes: { type: "number" },
       },
@@ -178,13 +186,37 @@ const TOOLS = [
   {
     name: "execute",
     description:
-      "Run a Playwright-style script for multi-step flows. Globals: page (goto, url(), title(), locator, getByRole/Text/Label/Placeholder/TestId, click, fill, press, selectOption, check, evaluate, waitForURL, waitForSelector, screenshot, keyboard, mouse, waitForEvent('popup')), context (pages(), newPage()), snapshot({find, diff}), ref('e12'), handoff(message, {start, timeoutMs}), secrets.type(locator, name), state (persists between calls), sleep(ms), console.log. Locators: .first() .nth() .filter({hasText}) .click() .fill() .pressSequentially() .textContent() .innerText() .inputValue() .count() .isVisible() .waitFor() .evaluate(). Return a value (a single expression returns itself); a returned screenshot Buffer is shown as an image.",
+      "Run a Playwright-style script for multi-step flows. Globals: page (goto, url(), title(), locator, getByRole/Text/Label/Placeholder/TestId, click, fill, press, selectOption, check, evaluate, waitForURL, waitForSelector, screenshot, keyboard, mouse, waitForEvent('popup')), context (pages(), newPage()), snapshot({find, diff}), ref('e12'), handoff(message, {start, timeoutMs}), secrets.type(locator, name), state (persists between calls), sleep(ms), console.log. Locators: .first() .nth() .filter({hasText}) .click() .fill() .pressSequentially() .setInputFiles(paths) .textContent() .innerText() .inputValue() .count() .isVisible() .waitFor() .evaluate(). handoff() waits about 45 s; if the user isn't done it throws handoff_waiting with the card still up: call the handoff tool on that tab to keep waiting. Return a value (a single expression returns itself); a returned screenshot Buffer is shown as an image.",
     inputSchema: { type: "object", properties: { code: { type: "string" }, timeoutMs: { type: "number", default: 120000 } }, required: ["code"] },
   },
   {
     name: "handoff",
-    description: "Hand the tab to the user for a step only they can do (login, 2FA, passkey, CAPTCHA, payment). Shows a card in the page, expands the agent group, sends a notification, and waits until they click Continue. Verify the result afterwards: continuing isn't proof of success.",
-    inputSchema: { type: "object", properties: { message: { type: "string" }, timeoutMs: { type: "number", default: 600000 }, tabId }, required: ["message"] },
+    description:
+      'Hand the tab to the user for a step only they can do (login, 2FA, passkey, CAPTCHA, payment). Shows a card in the page, notifies the user (and runs their hooks, e.g. a sound) and waits for them to click Continue. Each call waits at most waitSeconds (MCP clients stop waiting on a call after about a minute); outcome "waiting" means they haven\'t finished and the card is still up: call handoff again on the same tab to keep waiting for the same hand-off. Final outcomes: continued, timeout, cancelled, tab_closed. Input tools are refused in the tab until it ends. Verify the page afterwards: continuing isn\'t proof of success.',
+    inputSchema: {
+      type: "object",
+      properties: {
+        message: { type: "string", description: 'What the user should do, in one or two plain sentences, e.g. "Sign in to GitHub, then click Continue."' },
+        tabId,
+        waitSeconds: { type: "number", description: "How long this call waits before answering \"waiting\" (default 45)" },
+        timeoutSeconds: { type: "number", description: "How long the card stays up in total before the hand-off times out (default 600)" },
+      },
+      required: ["message"],
+    },
+  },
+  {
+    name: "upload",
+    description: `Put files into a file input: target the <input type=file> (hidden ones work) or the button, label or drop zone that stands for it. files are paths on this machine, or {name, mimeType, base64} objects. Up to ${Math.round(MAX_UPLOAD_BYTES / 1024)} KB in total (Firefox native messaging).`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        target,
+        files: { type: "array", items: { anyOf: [{ type: "string" }, { type: "object", properties: { name: { type: "string" }, mimeType: { type: "string" }, base64: { type: "string" } }, required: ["name", "base64"] }] } },
+        tabId,
+        frameId,
+      },
+      required: ["target", "files"],
+    },
   },
   {
     name: "network",
@@ -225,7 +257,7 @@ const TOOLS = [
   },
   {
     name: "settings",
-    description: "Read or change the extension's settings when the user asks: windowMode (current|separate), grouping (shared|session|none), idleMinutes (0|10|30|60), cursor, humanInput, handoffNotifications.",
+    description: "Read or change the extension's settings when the user asks: windowMode (current|separate), grouping (shared|session|none), groupCollapse (auto|off), idleMinutes (0|10|30|60), cursor, humanInput, handoffNotifications, muteTabs.",
     inputSchema: { type: "object", properties: { action: { type: "string", enum: ["get", "set"] }, values: { type: "object" } }, required: ["action"] },
   },
 ];
@@ -276,7 +308,21 @@ function findLines(snapshotText, find, ctx = 2) {
 
 // ---------- server ----------
 
-export function runMcp() {
+const HANDOFF_WAIT_MS = Number(process.env.BROWSE_FIREFOX_HANDOFF_WAIT_SECONDS || 45) * 1000;
+
+// `browse-firefox mcp --tools plain|execute|all`: which tools a client gets.
+const EXECUTE_SURFACE = new Set(["status", "tabs", "execute", "handoff", "settings"]);
+export function toolsFor(surface = "all") {
+  const which = String(surface || "all").toLowerCase();
+  if (which === "all") return TOOLS;
+  if (which === "plain") return TOOLS.filter((t) => t.name !== "execute");
+  if (which === "execute") return TOOLS.filter((t) => EXECUTE_SURFACE.has(t.name));
+  throw new Error(`--tools takes plain, execute or all (got "${surface}")`);
+}
+
+export function runMcp({ tools: surface = process.env.BROWSE_FIREFOX_TOOLS } = {}) {
+  const tools = toolsFor(surface);
+  const enabled = new Set(tools.map((t) => t.name));
   const sessionName = process.env.BROWSE_FIREFOX_SESSION || `agent-${crypto.randomBytes(2).toString("hex")}`;
   const session = new Session(sessionName);
   const runExecute = createRunner(session);
@@ -333,8 +379,9 @@ export function runMcp() {
           return [text({ currentTabId: session.currentTabId, tabs: all })];
         }
         case "new": {
-          const t = await session.call("tabs.new", { url: args.url || "about:blank" }, { timeoutMs: 40_000 });
+          const t = await session.call("tabs.new", { url: args.url || "about:blank", name: args.name, keepOpen: args.keepOpen }, { timeoutMs: 40_000 });
           session.currentTabId = t.tabId;
+          if (t.existing) t.note = `A tab named "${args.name}" was already open; it is returned as it is (not navigated).`;
           return [text(t)];
         }
         case "select": {
@@ -343,7 +390,7 @@ export function runMcp() {
           return [text(info)];
         }
         case "close": {
-          const id = args.tabId ?? session.currentTabId;
+          const id = args.tabId != null ? await session.resolveTab(args.tabId) : session.currentTabId;
           const r = await session.call("tabs.close", { tabId: id });
           if (id === session.currentTabId) session.currentTabId = null;
           return [text(r)];
@@ -548,13 +595,43 @@ export function runMcp() {
       }
     },
 
-    async handoff(args) {
+    async handoff(args, ctx = {}) {
       const t = await tab(args, { create: false });
-      const timeoutMs = args.timeoutMs ?? 600_000;
-      const r = await session.call("handoff", { tabId: t, message: args.message, timeoutMs }, { timeoutMs: timeoutMs + 10_000 });
+      const timeoutMs = args.timeoutSeconds ? args.timeoutSeconds * 1000 : (args.timeoutMs ?? 600_000);
+      const waitMs = Math.max(1000, Math.min(args.waitSeconds ? args.waitSeconds * 1000 : HANDOFF_WAIT_MS, timeoutMs));
+      const resumeId = session.handoffs.get(t);
+      const started = Date.now();
+      // Extensions before 0.2.0 don't wait in rounds: they hold the call until the hand-off ends.
+      const h = await health();
+      const legacy = h?.extension && /^0\.1\./.test(h.extension);
+      // Clients that send a progress token reset their call timeout on progress; tell them we're alive.
+      const ticker = ctx.progress
+        ? setInterval(() => ctx.progress(Math.round((Date.now() - started) / 1000), "Waiting for the user to finish in Firefox"), 10_000)
+        : null;
+      let r;
+      try {
+        r = legacy
+          ? await session.call("handoff", { tabId: t, message: args.message, timeoutMs }, { timeoutMs: timeoutMs + 10_000 })
+          : await session.call("handoff", { tabId: t, message: args.message, timeoutMs, waitMs, resumeId }, { timeoutMs: waitMs + 15_000 });
+      } finally {
+        clearInterval(ticker);
+      }
+      if (r.outcome === "waiting") {
+        session.handoffs.set(t, r.handoffId);
+        const total = Math.round(r.totalWaitedMs / 1000);
+        return [text({ ...r, tabId: t, next: `The user hasn't finished yet (${total}s so far, ${Math.round(r.remainingMs / 1000)}s left; the card is still up and they were notified). Call handoff again with tabId ${t} to keep waiting for this same hand-off. Don't act in this tab meanwhile.` })];
+      }
+      session.handoffs.delete(t);
       const info = await session.call("tab.info", { tabId: t }).catch(() => null);
       session.snapshots.delete(`${t}:0`);
-      return [text({ ...r, url: info?.url, title: info?.title, next: r.continued ? "The user says they're done. Verify the page state (snapshot) before going on." : "The hand-off ended without the user continuing." })];
+      const out = { ...r, tabId: t, url: info?.url, title: info?.title, next: r.continued ? "The user says they're done. Verify the page state (snapshot) before going on." : `The hand-off ended without the user continuing (${r.outcome}). Tell the user what you needed instead of retrying in a loop.` };
+      return r.continued ? [text(out)] : { isError: true, content: [text(out)] };
+    },
+
+    async upload(args) {
+      const files = loadFiles(args.files);
+      const { t, result } = await act(args, "setFiles", { target: args.target, files });
+      return afterAction(t, args.frameId, result);
     },
 
     async network(args) {
@@ -634,23 +711,52 @@ export function runMcp() {
         },
       });
     }
+    if (method === "notifications/cancelled") {
+      // The client gave up on a call (often its own timeout). Don't answer it; a hand-off it waited on stays
+      // up, so the agent's next handoff call on that tab picks it up again.
+      const call = inflight.get(JSON.stringify(params?.requestId));
+      if (call) call.cancelled = true;
+      return;
+    }
     if (method === "notifications/initialized" || method?.startsWith("notifications/")) return;
     if (method === "ping") return out({ jsonrpc: "2.0", id, result: {} });
-    if (method === "tools/list") return out({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
+    if (method === "tools/list") return out({ jsonrpc: "2.0", id, result: { tools } });
     if (method === "tools/call") {
       const name = params?.name;
-      const handler = handlers[name];
+      const handler = enabled.has(name) ? handlers[name] : null;
       if (!handler) return out({ jsonrpc: "2.0", id, error: { code: -32602, message: `Unknown tool ${name}` } });
+      const key = JSON.stringify(id);
+      const call = { cancelled: false };
+      inflight.set(key, call);
+      const progressToken = params?._meta?.progressToken;
+      const ctx = {
+        progress:
+          progressToken != null
+            ? (progress, message) => !call.cancelled && out({ jsonrpc: "2.0", method: "notifications/progress", params: { progressToken, progress, message } })
+            : null,
+      };
+      let reply;
       try {
-        const content = await handler(params.arguments || {});
-        return out({ jsonrpc: "2.0", id, result: { content } });
+        const res = await handler(params.arguments || {}, ctx);
+        reply = Array.isArray(res) ? { content: res } : res;
       } catch (err) {
         const code = err.code && !String(err.message).startsWith("[") ? `[${err.code}] ` : "";
-        return out({ jsonrpc: "2.0", id, result: { isError: true, content: [text(`${code}${err.message}`)] } });
+        reply = { isError: true, content: [text(`${code}${err.message}`)] };
+      } finally {
+        inflight.delete(key);
       }
+      if (call.cancelled) return;
+      return out({ jsonrpc: "2.0", id, result: reply });
     }
     if (id !== undefined) out({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } });
   }
+
+  const inflight = new Map(); // JSON request id -> { cancelled }
+
+  // A promise an agent's execute code dropped must not take the server (and every later call) down with it.
+  process.on("unhandledRejection", (err) => {
+    process.stderr.write(`browse-firefox: unhandled rejection (from execute code?): ${err?.stack || err}\n`);
+  });
 
   const rl = readline.createInterface({ input: process.stdin });
   rl.on("line", (line) => {
@@ -663,7 +769,12 @@ export function runMcp() {
     }
     onMessage(msg).catch((err) => msg.id !== undefined && out({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: String(err?.message || err) } }));
   });
-  rl.on("close", () => process.exit(0));
+  // The client went away: let calls already running answer (briefly), then exit.
+  rl.on("close", () => {
+    const deadline = Date.now() + 10_000;
+    const check = () => (inflight.size === 0 || Date.now() > deadline ? process.exit(0) : setTimeout(check, 100));
+    check();
+  });
 }
 
 export { TOOLS };

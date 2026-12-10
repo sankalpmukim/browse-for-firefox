@@ -6,9 +6,11 @@
 // Tags are stored with sessions.setTabValue, so they survive a Firefox restart with session restore.
 
 import { settings, onSettingsChange } from "./settings.js";
+import { handoffSummary } from "./handoff.js";
+import { emit } from "./events.js";
 
 const TAG = "browseFx";
-export const registry = new Map(); // tabId -> { session, kind, lastUsed, busy, openerTabId, createdAt }
+export const registry = new Map(); // tabId -> { session, kind, name, keepOpen, mutedByBrowse, lastUsed, busy, openerTabId, createdAt }
 export const pins = new Map(); // tabId -> Set of reasons that keep it open ("handoff", "recording", "network")
 const groups = new Map(); // key -> groupId
 let agentWindowId = null;
@@ -29,18 +31,51 @@ export async function restoreRegistry() {
 }
 
 export async function tagTab(tabId, info) {
-  const entry = { session: info.session ?? null, kind: info.kind, openerTabId: info.openerTabId ?? null, lastUsed: Date.now(), busy: 0, createdAt: Date.now() };
+  const entry = {
+    session: info.session ?? null,
+    kind: info.kind,
+    name: info.name ?? null,
+    keepOpen: !!info.keepOpen,
+    mutedByBrowse: false,
+    openerTabId: info.openerTabId ?? null,
+    lastUsed: Date.now(),
+    busy: 0,
+    createdAt: Date.now(),
+  };
   registry.set(tabId, entry);
-  await browser.sessions.setTabValue(tabId, TAG, { session: entry.session, kind: entry.kind }).catch(() => {});
+  await persist(tabId);
+  if (entry.kind === "agent" && settings.muteTabs) {
+    const tab = await browser.tabs.get(tabId).catch(() => null);
+    if (tab && !tab.mutedInfo?.muted) {
+      await browser.tabs.update(tabId, { muted: true }).catch(() => {});
+      entry.mutedByBrowse = true;
+    }
+  }
   badge(tabId);
   return entry;
 }
 
+/** Save what should survive a Firefox restart (session restore keeps tab values). */
+export async function persist(tabId) {
+  const entry = registry.get(tabId);
+  if (!entry) return;
+  await browser.sessions.setTabValue(tabId, TAG, { session: entry.session, kind: entry.kind, name: entry.name || undefined, keepOpen: entry.keepOpen || undefined }).catch(() => {});
+}
+
 export async function untagTab(tabId) {
+  const entry = registry.get(tabId);
   registry.delete(tabId);
   pins.delete(tabId);
+  // Unmute only what browse muted: a tab you muted yourself stays muted.
+  if (entry?.mutedByBrowse) await browser.tabs.update(tabId, { muted: false }).catch(() => {});
   await browser.sessions.removeTabValue(tabId, TAG).catch(() => {});
   badge(tabId);
+}
+
+/** The open tab an agent named (tabs {action:"new", name}), if any. */
+export function findNamed(name) {
+  for (const [tabId, entry] of registry) if (entry.name && entry.name === name) return tabId;
+  return null;
 }
 
 export function touch(tabId) {
@@ -142,7 +177,7 @@ async function ensureAgentWindow(url) {
   return { windowId: win.id, created: win.tabs?.[0] };
 }
 
-export async function openAgentTab(session, url = "about:blank") {
+export async function openAgentTab(session, url = "about:blank", { name, keepOpen } = {}) {
   let tab;
   if (settings.windowMode === "separate") {
     const { windowId, created } = await ensureAgentWindow(url);
@@ -151,7 +186,7 @@ export async function openAgentTab(session, url = "about:blank") {
     const windowId = await userWindow();
     tab = await browser.tabs.create({ windowId, url, active: false });
   }
-  await tagTab(tab.id, { session, kind: "agent" });
+  await tagTab(tab.id, { session, kind: "agent", name, keepOpen });
   await placeInGroup(tab.id, session).catch(() => {});
   return tab;
 }
@@ -195,7 +230,7 @@ async function placeInGroupUnsafe(tabId, session) {
   } else {
     groupId = await browser.tabs.group({ tabIds: [tabId], createProperties: { windowId: tab.windowId } });
     groups.set(key, groupId);
-    await browser.tabGroups.update(groupId, { color: "purple", collapsed: !tab.active }).catch(() => {});
+    await browser.tabGroups.update(groupId, { color: "purple", ...(settings.groupCollapse === "off" ? {} : { collapsed: !tab.active }) }).catch(() => {});
     if (settings.windowMode !== "separate") await browser.tabGroups.move(groupId, { index: 0 }).catch(() => {});
   }
   await refreshGroupTitles();
@@ -224,7 +259,7 @@ export async function expandGroupOf(tabId) {
 
 // Keep agent groups collapsed unless you are looking at one of their tabs.
 browser.tabs.onActivated.addListener(async ({ tabId, windowId }) => {
-  if (!hasGroups()) return;
+  if (!hasGroups() || settings.groupCollapse === "off") return;
   const active = await browser.tabs.get(tabId).catch(() => null);
   for (const groupId of new Set(groups.values())) {
     const group = await liveGroup(groupId);
@@ -274,6 +309,7 @@ export async function cleanupIdle({ olderThanMinutes, session } = {}) {
   const closed = [];
   for (const [tabId, entry] of registry) {
     if (entry.kind !== "agent" || entry.busy > 0 || isPinned(tabId)) continue;
+    if (entry.keepOpen) continue; // stays until an agent closes it by id, or you do
     if (session && entry.session !== session) continue;
     if (entry.lastUsed > cutoff) continue;
     await browser.tabs.remove(tabId).catch(() => {});
@@ -301,10 +337,15 @@ export async function describeTab(tabId) {
     windowId: tab.windowId,
     groupId: tab.groupId != null && tab.groupId !== -1 ? tab.groupId : undefined,
     kind: entry.kind ?? null,
+    name: entry.name || undefined,
+    keepOpen: entry.keepOpen || undefined,
+    muted: tab.mutedInfo?.muted || undefined,
     session: entry.session ?? null,
     openerTabId: entry.openerTabId ?? null,
     idleSeconds: entry.lastUsed ? Math.round((Date.now() - entry.lastUsed) / 1000) : null,
     pinnedBy: [...(pins.get(tabId) || [])],
+    busy: entry.busy > 0 || undefined,
+    handoff: handoffSummary(tabId),
     badge: (await browser.browserAction.getBadgeText({ tabId }).catch(() => "")) || undefined,
     toolbarTitle: await browser.browserAction.getTitle({ tabId }).catch(() => undefined),
   };

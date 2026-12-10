@@ -35,7 +35,7 @@ export function isolatedEnv() {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "bfx-"));
   return {
     base,
-    env: { ...process.env, XDG_DATA_HOME: path.join(base, "d"), XDG_STATE_HOME: path.join(base, "s"), BROWSE_FIREFOX_NO_LAUNCH: "1", BROWSE_FIREFOX_OUTPUT_DIR: path.join(base, "out") },
+    env: { ...process.env, XDG_DATA_HOME: path.join(base, "d"), XDG_STATE_HOME: path.join(base, "s"), XDG_CONFIG_HOME: path.join(base, "c"), BROWSE_FIREFOX_NO_LAUNCH: "1", BROWSE_FIREFOX_OUTPUT_DIR: path.join(base, "out") },
   };
 }
 

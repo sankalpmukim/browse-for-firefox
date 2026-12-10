@@ -86,7 +86,7 @@ try {
   assert.equal((await tabState()).lentTabs[0]?.badge, "ON", "still lent after continuing");
 
   step("a page can't fake Continue with a synthetic click");
-  const waiting3 = A.call("handoff", { message: "Fake test", timeoutMs: 4000 });
+  const waiting3 = A.call("handoff", { message: "Fake test", timeoutMs: 4000 }, { allowError: true });
   await sleep(1000);
   await A.call("evaluate", { expression: "() => { document.querySelectorAll('*').forEach(e => { try { e.click() } catch {} }); return 1 }", world: "page" });
   const handed3 = JSON.parse((await waiting3).text);

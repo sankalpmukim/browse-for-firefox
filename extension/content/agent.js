@@ -772,6 +772,106 @@
       .join("\n")}`, "strict");
   }
 
+  /**
+   * What the page has instead of a locator's match, as a suffix for the no-match error: elements of the
+   * locator's role, or with a similar name, with refs to act on. Empty when the locator has nothing to compare.
+   */
+  function nearMisses(steps) {
+    try {
+      const last = [...steps].reverse().find((st) => ["role", "text", "label", "placeholder", "alt", "title", "testid"].includes(st.kind));
+      if (!last) return "";
+      const role = last.kind === "role" ? last.role : null;
+      const raw = last.kind === "role" ? last.name : last.match;
+      const query = String(raw?.text ?? raw?.regex ?? raw ?? "").toLowerCase();
+      const words = query.split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 1);
+      const score = (name) => {
+        const n = name.toLowerCase();
+        if (!query) return 0;
+        if (n === query) return 100;
+        let sc = n.includes(query) || (n && query.includes(n)) ? 50 : 0;
+        for (const w of words) if (n.includes(w)) sc += 10;
+        return sc;
+      };
+      const pool = [];
+      let scanned = 0;
+      for (const el of deepElements(document.documentElement)) {
+        if (++scanned > 8000) break;
+        const r = roleOf(el);
+        if (!r || !REF_ROLES.has(r) || !isVisible(el)) continue;
+        pool.push({ el, role: r, name: clip((nameOf(el, r) || "").replace(/\s+/g, " ").trim(), 80) });
+      }
+      const sameRole = role ? pool.filter((c) => c.role === role) : [];
+      let picks;
+      let head;
+      if (role && sameRole.length) {
+        picks = sameRole.map((c) => ({ ...c, sc: score(c.name) })).sort((a, b) => b.sc - a.sc);
+        head = `Closest ${role} elements on the page:`;
+      } else {
+        picks = pool.map((c) => ({ ...c, sc: score(c.name) })).filter((c) => c.sc > 0).sort((a, b) => b.sc - a.sc);
+        if (!picks.length) return role ? `.\nThe page has no visible ${role}.` : query ? ".\nNo visible element has a similar name." : "";
+        head = role ? `The page has no visible ${role}. Elements with a similar name:` : "Elements with a similar name:";
+      }
+      const lines = picks.slice(0, 6).map((c) => `  - ${c.role}${c.name ? ` ${JSON.stringify(c.name)}` : ""} [ref=${refFor(c.el)}]`);
+      return `.\n${head}\n${lines.join("\n")}`;
+    } catch {
+      return "";
+    }
+  }
+
+  // ---------- files ----------
+
+  /** The file input a target stands for: itself, its label's control, one inside it, or the only one around. */
+  function fileInputFor(el) {
+    const isFile = (n) => n?.localName === "input" && n.type === "file";
+    if (isFile(el)) return el;
+    if (el.localName === "label" && isFile(el.control)) return el.control;
+    const inside = [...deepElements(el)].filter(isFile);
+    if (inside.length === 1) return inside[0];
+    const form = el.form || el.closest?.("form");
+    const inForm = form ? [...form.querySelectorAll("input[type=file]")] : [];
+    if (inForm.length === 1) return inForm[0];
+    const all = [...deepElements(document.documentElement)].filter(isFile);
+    if (all.length === 1) return all[0];
+    fail(`${describe(el)} isn't a file input, and there are ${all.length} file inputs on the page. Target the <input type=file> itself (snapshot shows it; a hidden one works too).`, "not_file_input");
+  }
+
+  function setFiles(el, { files = [] }) {
+    const input = fileInputFor(el);
+    if (input.disabled) fail(`File input is disabled: ${describe(input)}`, "disabled");
+    if (files.length > 1 && !input.multiple) fail(`This file input takes one file; got ${files.length}.`, "too_many_files");
+    const dt = new DataTransfer();
+    for (const f of files) {
+      const bin = atob(f.base64 || "");
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      dt.items.add(new File([bytes], f.name, { type: f.mimeType || "application/octet-stream", lastModified: f.lastModified || Date.now() }));
+    }
+    input.files = dt.files;
+    input.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    return { input: describe(input), files: [...input.files].map((f) => ({ name: f.name, size: f.size, type: f.type })) };
+  }
+
+  /** Resolve once the DOM has had no structural changes for `quietMs` (or `timeoutMs` passes). */
+  function domQuiet({ quietMs = 250, timeoutMs = 1500 } = {}) {
+    // A page that finished loading a while ago has had its chance to render.
+    if (document.readyState === "complete" && performance.now() > 3000) return { skipped: true };
+    return new Promise((resolve) => {
+      const start = performance.now();
+      let last = start;
+      const obs = new MutationObserver(() => (last = performance.now()));
+      obs.observe(document, { subtree: true, childList: true, characterData: true });
+      const tick = () => {
+        const now = performance.now();
+        if (now - last >= quietMs || now - start >= timeoutMs) {
+          obs.disconnect();
+          resolve({ waitedMs: Math.round(now - start) });
+        } else setTimeout(tick, 50);
+      };
+      setTimeout(tick, 50);
+    });
+  }
+
   // ---------- input ----------
 
   let cursorHost = null;
@@ -1601,6 +1701,12 @@
       }
       case "typeSecret":
         return typeSecret(resolveOne(args.target).element, args);
+      case "setFiles":
+        return setFiles(resolveOne(args.target, { allowHidden: true }).element, args);
+      case "domQuiet":
+        return domQuiet(args);
+      case "nearMisses":
+        return nearMisses(toSteps(args.target));
       case "handoff.show":
         return showHandoff(args);
       case "handoff.hide":

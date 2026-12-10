@@ -77,7 +77,7 @@ $("#settings").addEventListener("change", async (e) => {
   const el = e.target;
   let value = el.value;
   if (el.name === "idleMinutes") value = Number(value);
-  if (["cursor", "humanInput", "handoffNotifications"].includes(el.name)) value = value === "true";
+  if (["cursor", "humanInput", "handoffNotifications", "muteTabs"].includes(el.name)) value = value === "true";
   await browser.runtime.sendMessage({ type: "options.settings", values: { [el.name]: value } });
   $("#saved").textContent = "Saved. Applies right away.";
   clearTimeout(savedTimer);

@@ -61,11 +61,20 @@ export function createRunner(session) {
         return snap.text;
       },
       ref: (id) => p.ref(id),
+      // Waits one round (MCP clients stop waiting on a whole execute call after about a minute). If the user
+      // isn't done by then, the card stays up and the handoff tool on this tab picks the same hand-off up.
       handoff: async (message, o = {}) => {
         const tabId = await p._tab();
-        const waiting = session.call("handoff", { tabId, message, timeoutMs: o.timeoutMs ?? 600_000 }, { timeoutMs: (o.timeoutMs ?? 600_000) + 10_000 });
+        const timeoutMs = o.timeoutMs ?? 600_000;
+        const waitMs = Math.max(1000, Math.min(o.waitMs ?? Number(process.env.BROWSE_FIREFOX_HANDOFF_WAIT_SECONDS || 45) * 1000, timeoutMs));
+        const waiting = session.call("handoff", { tabId, message, timeoutMs, waitMs, resumeId: session.handoffs.get(tabId) }, { timeoutMs: waitMs + 15_000 });
         if (o.start) await o.start();
         const r = await waiting;
+        if (r.outcome === "waiting") {
+          session.handoffs.set(tabId, r.handoffId);
+          throw new BrowseError(`The user hasn't finished the hand-off yet (card still up in tab ${tabId}). Call the handoff tool with tabId ${tabId} to keep waiting, then continue with a new execute call.`, "handoff_waiting");
+        }
+        session.handoffs.delete(tabId);
         if (!r.continued) throw new BrowseError(`Hand-off ended without the user continuing (${r.outcome})`, "handoff_" + r.outcome);
         return r;
       },

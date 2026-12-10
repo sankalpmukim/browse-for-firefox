@@ -78,3 +78,77 @@ test("MCP server answers initialize and lists its tools", async () => {
     child.kill();
   }
 });
+
+test("mcp --tools picks the tool surface", async () => {
+  const { toolsFor } = await import("../src/mcp.mjs");
+  const all = toolsFor("all").map((t) => t.name);
+  assert.ok(all.includes("execute") && all.includes("click") && all.includes("upload"));
+  assert.ok(!toolsFor("plain").some((t) => t.name === "execute"));
+  assert.deepEqual(toolsFor("execute").map((t) => t.name).sort(), ["execute", "handoff", "settings", "status", "tabs"]);
+  assert.throws(() => toolsFor("some"), /plain, execute or all/);
+});
+
+test("loadFiles reads paths and inline files, and refuses what native messaging can't carry", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const { loadFiles } = await import("../src/browser.mjs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bfx-unit-"));
+  const file = path.join(dir, "note.txt");
+  fs.writeFileSync(file, "hello");
+  const [disk, inline] = loadFiles([file, { name: "a.png", base64: "data:image/png;base64,iVBO Rw==" }]);
+  assert.deepEqual([disk.name, disk.mimeType, Buffer.from(disk.base64, "base64").toString()], ["note.txt", "text/plain", "hello"]);
+  assert.deepEqual([inline.mimeType, inline.base64], ["image/png", "iVBORw=="]);
+  assert.throws(() => loadFiles(path.join(dir, "missing.txt")), /no such file/);
+  fs.writeFileSync(path.join(dir, "big.bin"), Buffer.alloc(800 * 1024));
+  assert.throws(() => loadFiles(path.join(dir, "big.bin")), /limited to/);
+});
+
+test("hooks get the event on stdin and as BROWSE_* variables", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const { runHook, hooksFor } = await import("../src/hooks.mjs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bfx-hook-"));
+  const out = path.join(dir, "out");
+  const data = { tabId: 7, handoffId: "h1", message: 'Sign in "now"; $(touch pwned)', origin: "https://example.com" };
+  const r = await runHook({ command: `cat > "${out}.json"; printf '%s|%s|%s' "$BROWSE_EVENT" "$BROWSE_TAB_ID" "$BROWSE_HANDOFF_MESSAGE" > "${out}.env"` }, "handoff.start", data);
+  assert.equal(r.ok, true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(`${out}.json`, "utf8")), { event: "handoff.start", ...data });
+  assert.equal(fs.readFileSync(`${out}.env`, "utf8"), `handoff.start|7|${data.message}`);
+  assert.ok(!fs.existsSync(path.join(os.homedir(), "pwned")));
+  const slow = await runHook({ command: "sleep 5", timeoutSeconds: 1 }, "handoff.start", {});
+  assert.equal(slow.ok, false);
+  assert.equal(slow.signal, "SIGKILL");
+  const hooks = { "handoff.start": [{ command: "a" }], "*": [{ command: "b" }] };
+  assert.deepEqual(hooksFor("handoff.start", hooks).map((h) => h.command), ["a", "b"]);
+  assert.deepEqual(hooksFor("tab.lent", hooks).map((h) => h.command), ["b"]);
+});
+
+test("the macOS notify hook passes agent text as data, never as AppleScript or shell", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const { execFileSync } = await import("node:child_process");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bfx-notify-"));
+  const bin = path.join(dir, "bin");
+  fs.mkdirSync(bin);
+  // Stand-ins that record what they were given.
+  fs.writeFileSync(path.join(bin, "osascript"), `#!/bin/sh\nprintf '%s\\n' "$@" > "${dir}/osascript.args"\ncat > "${dir}/osascript.src"\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "afplay"), `#!/bin/sh\nprintf '%s' "$1" > "${dir}/afplay.args"\n`, { mode: 0o755 });
+  const message = 'Sign in" & (do shell script "touch /tmp/bfx-pwned") & "';
+  execFileSync("/bin/sh", [path.join(root, "hooks/notify-macos.sh")], {
+    env: { PATH: `${bin}:/usr/bin:/bin`, BROWSE_EVENT: "handoff.start", BROWSE_HANDOFF_MESSAGE: message, BROWSE_ORIGIN: "https://example.com", BROWSE_TAB_ID: "12", BROWSE_HOOK_SOUND: `${dir}/ding.aiff` },
+  });
+  fs.writeFileSync(`${dir}/ding.aiff`, "");
+  execFileSync("/bin/sh", [path.join(root, "hooks/notify-macos.sh")], {
+    env: { PATH: `${bin}:/usr/bin:/bin`, BROWSE_EVENT: "handoff.start", BROWSE_HANDOFF_MESSAGE: message, BROWSE_TAB_ID: "12", BROWSE_HOOK_SOUND: `${dir}/ding.aiff` },
+  });
+  const args = fs.readFileSync(`${dir}/osascript.args`, "utf8").split("\n");
+  assert.equal(args[0], "-");
+  assert.equal(args[3], message, "message is an argument");
+  assert.ok(!fs.readFileSync(`${dir}/osascript.src`, "utf8").includes("touch"), "message never enters the script source");
+  assert.equal(fs.readFileSync(`${dir}/afplay.args`, "utf8"), `${dir}/ding.aiff`);
+  assert.ok(!fs.existsSync("/tmp/bfx-pwned"));
+  // Other events are ignored.
+  fs.rmSync(`${dir}/osascript.args`);
+  execFileSync("/bin/sh", [path.join(root, "hooks/notify-macos.sh")], { env: { PATH: `${bin}:/usr/bin:/bin`, BROWSE_EVENT: "tab.lent" } });
+  assert.ok(!fs.existsSync(`${dir}/osascript.args`));
+});

@@ -4,11 +4,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { ROOT, CLI, DATA_DIR, STATE_DIR, HOST_NAME, HOST_WRAPPER, EXTENSION_ID, EXTENSION_DIR, SOCKET, VERSION, LOG_FILE, nativeManifestDir, ensurePrivateDir } from "./paths.mjs";
+import { ROOT, CLI, DATA_DIR, STATE_DIR, HOST_NAME, HOST_WRAPPER, BIN_WRAPPER, EXTENSION_ID, EXTENSION_DIR, SOCKET, VERSION, LOG_FILE, nativeManifestDir, ensurePrivateDir } from "./paths.mjs";
 import { health } from "./client.mjs";
 
 const home = os.homedir();
-const BIN_WRAPPER = path.join(DATA_DIR, "bin", "browse-firefox");
 const LOCAL_BIN = path.join(process.env.XDG_BIN_HOME || path.join(home, ".local/bin"), "browse-firefox");
 const MCP_NAME = "browse-firefox";
 const DIST = path.join(ROOT, "dist");
@@ -47,7 +46,8 @@ const AGENTS = {
       return editJson(file, (cfg) => {
         cfg.mcp ??= {};
         cfg.mcp.servers ??= {};
-        cfg.mcp.servers[MCP_NAME] = { type: "local", command: [BIN_WRAPPER, "mcp"], enabled: true };
+        // execute runs up to 2 minutes; hand-offs answer every ~45 s either way.
+        cfg.mcp.servers[MCP_NAME] = { type: "local", command: [BIN_WRAPPER, "mcp"], enabled: true, timeout: { execution: 300_000 } };
       });
     },
     remove(file) {
@@ -106,7 +106,8 @@ const AGENTS = {
     detect: () => fs.existsSync(path.join(home, ".codex")),
     add(file) {
       const before = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-      const block = `[mcp_servers.${MCP_NAME}]\ncommand = ${JSON.stringify(BIN_WRAPPER)}\nargs = ["mcp"]\nstartup_timeout_sec = 30\n`;
+      // Codex stops waiting on a tool call after 60 s by default; execute may run up to 2 minutes.
+      const block = `[mcp_servers.${MCP_NAME}]\ncommand = ${JSON.stringify(BIN_WRAPPER)}\nargs = ["mcp"]\nstartup_timeout_sec = 30\ntool_timeout_sec = 300\n`;
       const without = removeTomlBlock(before);
       backup(file);
       fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -211,6 +212,17 @@ export async function install(flags = {}) {
     }
   }
   lines.push(`  Any other MCP client: { "command": ${JSON.stringify(BIN_WRAPPER)}, "args": ["mcp"] }`);
+
+  // Hooks: a notification and a sound when an agent hands a tab to you (keeps an existing hooks.json).
+  if (flags.hooks !== false && flags["no-hooks"] !== true) {
+    try {
+      const { initHooks } = await import("./hooks.mjs");
+      const r = initHooks();
+      lines.push(r.created ? `✓ Hooks: ${r.file} (notification + sound on hand-off; try \`browse-firefox hooks test\`)` : `✓ Hooks: keeping ${r.file}`);
+    } catch (err) {
+      lines.push(`! Hooks: ${err.message}`);
+    }
+  }
 
   const xpi = build();
   lines.push(`✓ Extension package: ${xpi}`);
